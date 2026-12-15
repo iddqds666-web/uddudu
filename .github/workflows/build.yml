@@ -1,0 +1,91 @@
+name: Build CIA
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitarm:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build 3dsx
+        run: |
+          if [ ! -d "$DEVKITPRO/libctru" ]; then
+            for i in 1 2 3 4 5; do
+              dkp-pacman -Sy --needed --noconfirm 3ds-dev && break
+              echo "Attempt $i failed, waiting"
+              sleep $((i * 30))
+            done
+          fi
+          test -d "$DEVKITPRO/libctru" || { echo "libctru is not installed"; exit 1; }
+          if [ -f main.c ]; then mkdir -p source && mv main.c source/main.c; fi
+          make
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-out
+          path: |
+            shiro3ds.elf
+            shiro3ds.3dsx
+
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-out
+          path: .
+
+      - name: Check banner and icon files
+        run: |
+          test -f banner.png || { echo "ERROR: banner.png is missing from the repository root"; exit 1; }
+          test -f icon.png || { echo "ERROR: icon.png is missing from the repository root"; exit 1; }
+          test -f audio.wav || { echo "ERROR: audio.wav is missing from the repository root"; exit 1; }
+          test -f shiro.rsf || { echo "ERROR: shiro.rsf is missing from the repository root"; exit 1; }
+          python3 - <<'PY'
+          import struct
+          def png_size(path):
+              with open(path, "rb") as f:
+                  head = f.read(24)
+              if len(head) != 24 or head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+                  raise SystemExit(f"ERROR: {path} is not a valid PNG")
+              return struct.unpack(">II", head[16:24])
+          banner_size = png_size("banner.png")
+          icon_size = png_size("icon.png")
+          print("banner.png:", banner_size)
+          print("icon.png:", icon_size)
+          if banner_size != (256, 128):
+              raise SystemExit("ERROR: banner.png must be exactly 256x128 pixels")
+          if icon_size != (48, 48):
+              raise SystemExit("ERROR: icon.png must be exactly 48x48 pixels")
+          PY
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl unzip
+          mkdir -p "$HOME/tools" && cd "$HOME/tools"
+          curl -sSLO https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.19.0/makerom-v0.19.0-ubuntu_x86_64.zip
+          unzip -oq makerom-v0.19.0-ubuntu_x86_64.zip
+          curl -sSL https://github.com/carstene1ns/3ds-bannertool/releases/download/1.2.3/bannertool-1.2.3-linux.tar.gz | tar xz
+          cp bannertool-*/bannertool .
+          chmod +x makerom bannertool
+          echo "$HOME/tools" >> "$GITHUB_PATH"
+
+      - name: Make CIA
+        run: |
+          bannertool makebanner -i banner.png -a audio.wav -o banner.bnr
+          bannertool makesmdh -s "shiro" -l "Chip, noise and ambient synth" -p "shiro" -i icon.png -r regionfree -o icon.icn
+          makerom -f cia -target t -exefslogo -o shiro3ds.cia -elf shiro3ds.elf -rsf shiro.rsf -icon icon.icn -banner banner.bnr
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shiro3ds
+          path: |
+            shiro3ds.cia
+            shiro3ds.3dsx
